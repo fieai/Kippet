@@ -67,7 +67,8 @@ extension ShelfDelegate {
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.scheduleCapture() }
         }
-        timer.tolerance = 0.025
+        // Generous tolerance lets the system coalesce these wakeups with others.
+        timer.tolerance = 0.1
         RunLoop.main.add(timer, forMode: .common)
         captureTimer = timer
         scheduleCapture()

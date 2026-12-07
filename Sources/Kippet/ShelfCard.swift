@@ -72,7 +72,7 @@ struct ShelfCard: View {
                     if clip.title != nil, let source = clip.sourceName {
                         Text("\(source) ·").lineLimit(1)
                     }
-                    Text("\(Text(clip.date, style: .relative))前")
+                    ClipAgeText(date: clip.date, shelfIsOpen: shelfIsOpen)
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -230,6 +230,29 @@ struct ShelfCard: View {
                                        startPoint: .top, endPoint: .bottom)
                     }
             }
+        }
+    }
+}
+
+/// Refreshes once a minute, and only while the shelf is on screen; a hidden shelf does no work.
+private struct ClipAgeText: View {
+    let date: Date
+    let shelfIsOpen: Bool
+
+    var body: some View {
+        if shelfIsOpen {
+            TimelineView(.everyMinute) { context in
+                label(at: context.date)
+            }
+        } else {
+            label(at: .now)
+        }
+    }
+
+    private func label(at now: Date) -> Text {
+        switch ClipAge(since: date, now: now) {
+        case .justNow: Text("刚刚")
+        case let .ago(duration): Text(L("%@前", duration))
         }
     }
 }

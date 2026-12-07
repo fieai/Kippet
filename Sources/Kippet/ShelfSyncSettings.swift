@@ -31,11 +31,16 @@ struct ShelfSyncSettings: View {
                         Button("立即同步") { Task { await sync.syncNow() } }
                             .disabled(sync.status == .syncing)
                         Button("停止同步", action: sync.stop)
-                        // Kept on the button row so starting a sync never pushes the rows below.
-                        ProgressView().controlSize(.small)
-                            .opacity(sync.status == .syncing ? 1 : 0)
-                            .accessibilityHidden(sync.status != .syncing)
-                            .accessibilityLabel("正在同步")
+                        // Kept on the button row so starting a sync never pushes the rows below. Only
+                        // built while syncing: an invisible spinner still animates every frame.
+                        ZStack {
+                            if sync.status == .syncing {
+                                ProgressView().controlSize(.small)
+                                    .accessibilityLabel("正在同步")
+                                    .transition(.opacity)
+                            }
+                        }
+                        .frame(width: 16, height: 16)
                     }
                     .animation(ShelfMotion.lift, value: sync.status == .syncing)
                 } else if case let .error(message) = sync.status {

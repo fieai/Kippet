@@ -5,6 +5,7 @@
 "%@ 秒" = "%@ sec";
 "%@ 贴下一条" = "%@ Paste Next";
 "%@前" = "%@ ago";
+"刚刚" = "Just now";
 "%@后删除" = "Delete after %@";
 "%lld 个文件" = "%lld files";
 "%lld 字" = "%lld chars";
