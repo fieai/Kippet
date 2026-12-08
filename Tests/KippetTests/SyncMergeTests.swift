@@ -85,7 +85,7 @@ struct SyncMergeTests {
         let source = Clip(
             id: UUID(), payload: .link("https://example.test"), date: time, groupIDs: [board]
         )
-        var blobs: [SyncBlob: Data] = [:]
+        var blobs = SyncBlobs()
         let member = try #require(SyncClip(source, blobs: &blobs))
         let deletion = SyncTombstone(id: board, kind: .group, deletedAt: time + 1)
         let merged = SyncMerge.merge([state(a, clips: [member]), state(b, tombstones: [deletion])], now: time)
@@ -104,15 +104,15 @@ struct SyncMergeTests {
             Clip(id: UUID(), payload: .files([URL(fileURLWithPath: "/tmp/image.png")]),
                  date: time, isFavorite: true, imageSnapshot: image),
         ]
-        var blobs: [SyncBlob: Data] = [:]
+        var blobs = SyncBlobs()
         let records = originals.compactMap { SyncClip($0, blobs: &blobs) }
         let encoded = try JSONEncoder().encode(state(a, clips: records))
         let restored = try SyncState.decode(encoded).clips
         #expect(restored == records)
-        #expect(blobs.count == 2)
+        #expect(blobs.data.count == 2)
         #expect(SyncBlob(data).hash == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         for (original, record) in zip(originals, restored) {
-            let clip = record.materialize(existing: nil, blobs: blobs)
+            let clip = record.materialize(existing: nil, blobs: blobs.data)
             #expect(clip.payload == original.payload)
             #expect(clip.imageSnapshot == original.imageSnapshot)
             #expect(clip.pendingSyncPayload == nil)
@@ -140,8 +140,19 @@ struct SyncMergeTests {
         }
     }
 
+    @Test func lazyBlobSourcesCanSupplyAnotherCopyAfterAnInvalidLoad() throws {
+        let bytes = Data("shared image".utf8)
+        let blob = SyncBlob(bytes)
+        var blobs = SyncBlobs()
+        blobs.add(blob) { Data("corrupt copy".utf8) }
+        #expect(throws: CocoaError.self) { try blobs.load(blob) }
+        blobs.add(blob) { bytes }
+        #expect(blobs.data.isEmpty)
+        #expect(try blobs.load(blob) == bytes)
+    }
+
     private func clip(id: UUID, text: String, at modifiedAt: Date) throws -> SyncClip {
-        var blobs: [SyncBlob: Data] = [:]
+        var blobs = SyncBlobs()
         return try #require(SyncClip(Clip(
             id: id, payload: .text(text, rtf: nil, html: nil), date: time,
             isFavorite: true, modifiedAt: modifiedAt

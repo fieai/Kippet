@@ -19,7 +19,9 @@ final class DetectionCache {
     private let entries = NSCache<NSUUID, Entry>()
 
     init() {
-        entries.countLimit = 500
+        // Content-type filters ask for every clip. A limit below the history size evicts entries
+        // mid-scan, so each filter re-ran detection over the whole history. Entries are tiny.
+        entries.countLimit = 20_000
     }
 
     func result(for clip: Clip) -> DetectedContent? {

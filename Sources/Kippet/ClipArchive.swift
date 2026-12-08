@@ -7,7 +7,7 @@ struct ClipArchive: Sendable {
         .appending(path: "History.plist"))
 
     private let legacyURL: URL
-    private let databaseURL: URL
+    let databaseURL: URL
 
     init(legacyURL: URL) {
         self.legacyURL = legacyURL
@@ -61,7 +61,8 @@ struct ClipArchive: Sendable {
     // Supply newest clips first when inserting or moving more than one.
     func write(
         upserting: [Clip], removing: [Clip.ID], groups: [ClipGroup]? = nil, order: [Clip.ID]? = nil,
-        tombstones: [SyncTombstone]? = nil, searchToken: String = UUID().uuidString
+        tombstones: [SyncTombstone]? = nil, searchToken: String = UUID().uuidString,
+        connection: ArchiveConnection? = nil
     ) throws {
         guard !upserting.isEmpty || !removing.isEmpty || groups != nil || tombstones != nil else { return }
         let prepared = upserting.map { clip in
@@ -69,7 +70,7 @@ struct ClipArchive: Sendable {
             if clip.contentHash == nil { clip.contentHash = clip.computeContentHash() }
             return clip
         }
-        try withDatabase { db in
+        let commit = { (db: Database) throws in
             try db.ensureBlobTable()
             db.prepareSearchIndex()
             try db.transaction {
@@ -108,10 +109,18 @@ struct ClipArchive: Sendable {
                 }
             }
         }
+        if let connection { try connection.use(commit) } else { try withDatabase(commit) }
         for clip in prepared { clip.blobSource?.didPersist() }
     }
 
     func withDatabase<T>(readOnly: Bool = false, busyTimeout: Int32 = 2_000, _ body: (Database) throws -> T) throws -> T {
+        let handle = try openDatabase(readOnly: readOnly, busyTimeout: busyTimeout)
+        defer { sqlite3_close(handle) }
+        return try body(Database(handle: handle))
+    }
+
+    /// Opens a configured, migrated connection. The caller closes it.
+    func openDatabase(readOnly: Bool = false, busyTimeout: Int32 = 2_000) throws -> OpaquePointer {
         if !readOnly {
             try FileManager.default.createDirectory(
                 at: databaseURL.deletingLastPathComponent(),
@@ -122,19 +131,24 @@ struct ClipArchive: Sendable {
         var handle: OpaquePointer?
         let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         let result = sqlite3_open_v2(databaseURL.path, &handle, flags, nil)
-        defer { if let handle { sqlite3_close(handle) } }
         guard result == SQLITE_OK, let handle else {
+            if let handle { sqlite3_close(handle) }
             throw ArchiveError.database(String(cString: sqlite3_errstr(result)))
         }
-        let db = Database(handle: handle)
-        try db.check(sqlite3_busy_timeout(handle, busyTimeout))
-        if !readOnly { try db.execute("PRAGMA foreign_keys = ON") }
-        let version = try db.schemaVersion()
-        if version != 1, version != 2 {
-            if readOnly { throw ArchiveError.unsupportedVersion(version) }
-            try migrate(db)
+        do {
+            let db = Database(handle: handle)
+            try db.check(sqlite3_busy_timeout(handle, busyTimeout))
+            if !readOnly { try db.execute("PRAGMA foreign_keys = ON") }
+            let version = try db.schemaVersion()
+            if version != 1, version != 2 {
+                if readOnly { throw ArchiveError.unsupportedVersion(version) }
+                try migrate(db)
+            }
+            return handle
+        } catch {
+            sqlite3_close(handle)
+            throw error
         }
-        return try body(db)
     }
 
     private func migrate(_ db: Database) throws {
@@ -300,6 +314,12 @@ struct Database {
     func finishWrite(_ statement: OpaquePointer) throws {
         guard sqlite3_step(statement) == SQLITE_DONE else { throw error }
         try check(sqlite3_reset(statement))
+    }
+
+    /// Whether the last call failed because another connection held the file.
+    var isBusy: Bool {
+        let code = sqlite3_errcode(handle) & 0xFF
+        return code == SQLITE_BUSY || code == SQLITE_LOCKED
     }
 
     func check(_ result: Int32) throws {

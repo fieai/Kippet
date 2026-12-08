@@ -106,6 +106,8 @@ final class ClipboardStore {
             archiveReadable = false
             storageError = L("无法读取历史文件，本次运行的记录仅保存在内存中。")
         }
+        // After loading, so a one-time archive upgrade never competes with the load for the file.
+        if archiveReadable { writer.prepare() }
         sweepExpired()
         expiryTimer = Task { [weak self] in
             while !Task.isCancelled {
@@ -262,10 +264,10 @@ final class ClipboardStore {
     }
 
     @discardableResult
-    func remove(_ id: Clip.ID, keepingForUndo: Bool = true) -> RemovedClip? {
+    func remove(_ id: Clip.ID, keepingForUndo: Bool = true, recordingSyncDeletion: Bool = true) -> RemovedClip? {
         guard let index = clips.firstIndex(where: { $0.id == id }) else { return nil }
         let original = clips[index]
-        let undoClip = keepingForUndo ? (try? original.materializedImages()) : nil
+        let undoClip = keepingForUndo ? original.preservedForUndo() : nil
         var positionsInBoards: [ClipGroup.ID: Int] = [:]
         for board in groups.indices where clips[index].groupIDs?.contains(groups[board].id) == true {
             if let position = groups[board].cardOrder?.firstIndex(of: id) {
@@ -280,11 +282,11 @@ final class ClipboardStore {
             olderID: index + 1 < clips.count ? clips[index + 1].id : nil,
             positionsInBoards: positionsInBoards
         )
-        if deletion.clip.isSyncSaved {
+        if recordingSyncDeletion, deletion.clip.isSyncSaved {
             recordSyncDeletion(id: id, kind: .clip, after: deletion.clip.modifiedAt ?? deletion.clip.date)
         }
         clips.remove(at: index)
-        save(removing: [id], groupsChanged: !positionsInBoards.isEmpty)
+        save(removing: [id], groupsChanged: !positionsInBoards.isEmpty, preserving: undoClip.map { [$0] } ?? [])
         return deletion
     }
 
@@ -560,7 +562,8 @@ final class ClipboardStore {
     }
 
     func save(
-        upserting: [Clip] = [], removing: [Clip.ID] = [], groupsChanged: Bool = false, restoringOrder: Bool = false
+        upserting: [Clip] = [], removing: [Clip.ID] = [], groupsChanged: Bool = false, restoringOrder: Bool = false,
+        preserving: [Clip] = []
     ) {
         if !queuedOCR.isDisjoint(with: removing) {
             let removed = Set(removing)
@@ -577,12 +580,27 @@ final class ClipboardStore {
         if let token { searchToken = token }
         writer.save(
             upserting: upserting, removing: removing, groups: groupsChanged ? groups : nil,
-            currentOrder: order, restoringOrder: restoringOrder, tombstones: tombstones, searchToken: token
-        ) { [weak self] succeeded in
+            currentOrder: order, restoringOrder: restoringOrder, tombstones: tombstones, searchToken: token,
+            preserving: preserving
+        ) { [weak self] outcome in
             Task { @MainActor [weak self] in
-                if succeeded, self?.pendingOrderRepair == repair { self?.pendingOrderRepair = nil }
-                self?.storageError = succeeded ? nil : L("无法保存剪贴板历史。")
+                guard let self else { return }
+                if outcome.succeeded, pendingOrderRepair == repair { pendingOrderRepair = nil }
+                storageError = outcome.succeeded ? nil : L("无法保存剪贴板历史。")
+                dropUnsavable(outcome.dropped)
             }
+        }
+    }
+
+    /// Takes away cards the writer could not save because their images are gone, unless they changed since.
+    private func dropUnsavable(_ dropped: [Clip]) {
+        for clip in dropped {
+            guard let current = clips.first(where: { $0.id == clip.id }),
+                  current.imageBlob == clip.imageBlob, current.snapshotBlob == clip.snapshotBlob,
+                  // Bytes staged since mean a later save can still write the card.
+                  ClipBlobKind.allCases.allSatisfy({ current.blobSource?.staged($0) == nil }) else { continue }
+            // Only this Mac lost the image. Other Macs keep the card, and sync can bring it back.
+            _ = remove(clip.id, keepingForUndo: false, recordingSyncDeletion: false)
         }
     }
 }

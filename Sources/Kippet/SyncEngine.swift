@@ -20,6 +20,7 @@ final class SyncEngine {
     private let defaults: UserDefaults
     private let store: ClipboardStore
     private let queue = DispatchQueue(label: "Kippet.sync", qos: .utility)
+    @ObservationIgnored private var destination: SyncFolder?
     @ObservationIgnored private var debounce: Task<Void, Never>?
     @ObservationIgnored private var poll: Task<Void, Never>?
     @ObservationIgnored private var running: Task<Void, Never>?
@@ -87,7 +88,7 @@ final class SyncEngine {
     }
 
     func flush() {
-        guard let folder, store.canReadSyncLibrary else { return }
+        guard let folder, let destination, store.canReadSyncLibrary else { return }
         cancelWork()
         let selected = movedFolder(from: folder) ?? folder
         let accessedMovedFolder = selected != folder && selected.startAccessingSecurityScopedResource()
@@ -96,15 +97,15 @@ final class SyncEngine {
             if hasScopedAccess { folder.stopAccessingSecurityScopedResource() }
             hasScopedAccess = false
         }
-        let destination = SyncFolder(selected: selected, deviceID: deviceID)
+        let target = selected == folder ? destination : SyncFolder(selected: selected, deviceID: deviceID)
         let library = store.syncLibrary()
         let device = device()
         do {
             try queue.sync {
-                var blobs: [SyncBlob: Data] = [:]
-                let local = try SyncState(device: device, records: library.records(blobs: &blobs))
+                var blobs = SyncBlobs()
+                let local = SyncState(device: device, records: try library.records(blobs: &blobs))
                 let records = SyncMerge.merge([local], now: device.updatedAt, privateIDs: library.privateIDs)
-                try destination.write(records, blobs: blobs, device: device, force: true)
+                try target.write(records, blobs: blobs, device: device, force: true)
             }
         } catch {
             status = .error(L("同步失败。%@", error.localizedDescription))
@@ -113,6 +114,7 @@ final class SyncEngine {
 
     private func connect(_ url: URL) {
         folder = url
+        destination = SyncFolder(selected: url, deviceID: deviceID)
         isEnabled = true
         hasScopedAccess = url.startAccessingSecurityScopedResource()
         requestSync()
@@ -132,6 +134,7 @@ final class SyncEngine {
         if hasScopedAccess { folder?.stopAccessingSecurityScopedResource() }
         hasScopedAccess = false
         folder = nil
+        destination = nil
         isEnabled = false
         status = .idle
         lastSyncedAt = nil
@@ -167,7 +170,7 @@ final class SyncEngine {
     }
 
     private func beginSync() {
-        guard let folder else { return }
+        guard let folder, let destination else { return }
         guard store.canReadSyncLibrary else {
             status = .error(L("无法读取本机收藏，暂时无法同步。"))
             return
@@ -176,7 +179,6 @@ final class SyncEngine {
         status = .syncing
         needsRead = false
         let generation = self.generation
-        let destination = SyncFolder(selected: folder, deviceID: deviceID)
         let library = store.syncLibrary()
         let revision = store.syncRevision
         let device = device()
@@ -195,7 +197,7 @@ final class SyncEngine {
                     return $0.id.uuidString < $1.id.uuidString
                 }
                 if store.syncRevision == revision {
-                    store.applySync(result.records, blobs: result.blobs)
+                    store.applySync(result.records, blobs: result.blobs.data)
                     try await runIO {
                         try destination.write(result.records, blobs: result.blobs, device: device)
                     }

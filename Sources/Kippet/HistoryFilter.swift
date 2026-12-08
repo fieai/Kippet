@@ -104,7 +104,7 @@ extension ClipboardStore {
         )
         if let lastFilter, lastFilter.filter == filter { return lastFilter.results }
         let snapshot = searchToken.flatMap {
-            archive.searchCandidates(for: search, historyCount: clips.count, token: $0)
+            archive.searchCandidates(for: search, token: $0)
         }.map { candidates in clips.filter { candidates.contains($0.id) } } ?? clips
         let group = groupID.flatMap { id in groups.first { $0.id == id } }
 

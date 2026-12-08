@@ -68,6 +68,8 @@ extension ClipboardStore {
         if groupsChanged { groups = updatedGroups }
         guard groupsChanged || syncTombstonesChanged || !changed.isEmpty || !removed.isEmpty else { return }
         if !changed.isEmpty || !removed.isEmpty { clips = added + existing }
+        // Synced edits keep the card's ID, so drop detection results computed from the old text.
+        for id in changed.map(\.id) + removed { detectionCache.invalidate(id) }
         save(upserting: changed, removing: removed, groupsChanged: groupsChanged, restoringOrder: !changed.isEmpty)
         for clip in changed { queueOCR(clip) }
     }

@@ -2,10 +2,8 @@ import Foundation
 import SQLite3
 
 enum HistorySearchIndex {
-    static let minimumHistoryCount = 2_000
-
-    // Dropping ASCII punctuation and whitespace broadens the candidate set. Retain rows
-    // with other scalars for Foundation's locale-sensitive comparison.
+    // Strip punctuation and spacing from both sides to broaden the candidate set.
+    // Keep fields with other scalars on the scan path for Foundation's locale-sensitive comparison.
     static func normalized(_ text: String) -> String? {
         var normalized = String.UnicodeScalarView()
         for scalar in text.unicodeScalars {
@@ -15,7 +13,14 @@ enum HistorySearchIndex {
             case 0x09...0x0D, 0x20...0x7E:
                 continue
             default:
-                return nil
+                switch scalar.properties.generalCategory {
+                case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+                     .initialPunctuation, .finalPunctuation, .otherPunctuation,
+                     .spaceSeparator, .lineSeparator, .paragraphSeparator:
+                    continue
+                default:
+                    return nil
+                }
             }
         }
         return String(normalized)
@@ -39,9 +44,8 @@ enum HistorySearchIndex {
 }
 
 extension ClipArchive {
-    func searchCandidates(for query: String, historyCount: Int, token: String) -> Set<Clip.ID>? {
-        guard historyCount > HistorySearchIndex.minimumHistoryCount, query.count >= 3,
-              HistorySearchIndex.isAvailable, let normalized = HistorySearchIndex.normalized(query),
+    func searchCandidates(for query: String, token: String) -> Set<Clip.ID>? {
+        guard query.count >= 3, HistorySearchIndex.isAvailable, let normalized = HistorySearchIndex.normalized(query),
               normalized.count >= 3 else { return nil }
         return try? withDatabase(readOnly: true, busyTimeout: 0) { db in
             try db.transaction("BEGIN") {
@@ -74,6 +78,8 @@ extension Database {
         guard HistorySearchIndex.isAvailable, (try? searchIndexIsReady()) == false else { return }
         try? transaction {
             guard try !searchIndexIsReady() else { return }
+            // Without its token, V1 rebuilds from the original clips or falls back to scanning.
+            // If it rebuilds the shared index, invalidate V2 so later V1 writes cannot leave a stale V2 token.
             try execute("""
                 CREATE TABLE IF NOT EXISTS clip_search_rows (
                     slot INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, needs_scan INTEGER NOT NULL
@@ -84,6 +90,11 @@ extension Database {
                 );
                 DELETE FROM clip_search;
                 DELETE FROM clip_search_rows;
+                DELETE FROM metadata WHERE key = 'clipSearchV1';
+                CREATE TRIGGER IF NOT EXISTS clip_search_invalidate_v2 AFTER INSERT ON metadata
+                WHEN NEW.key = 'clipSearchV1' BEGIN
+                    DELETE FROM metadata WHERE key = 'clipSearchV2';
+                END;
                 """)
             let decoder = PropertyListDecoder()
             try withStatement("SELECT content FROM clips") { statement in
@@ -103,7 +114,7 @@ extension Database {
     }
 
     func searchIndexToken() throws -> String? {
-        try withStatement("SELECT content FROM metadata WHERE key = 'clipSearchV1'") { statement in
+        try withStatement("SELECT content FROM metadata WHERE key = 'clipSearchV2'") { statement in
             guard try nextRow(statement), let token = sqlite3_column_text(statement, 0) else { return nil }
             return String(cString: token)
         }
@@ -111,7 +122,7 @@ extension Database {
 
     private func setSearchIndexToken(_ token: String) throws {
         try withStatement("""
-            INSERT INTO metadata (key, content) VALUES ('clipSearchV1', ?)
+            INSERT INTO metadata (key, content) VALUES ('clipSearchV2', ?)
             ON CONFLICT(key) DO UPDATE SET content = excluded.content
             """) { statement in
                 try bind(token, to: statement, at: 1)
@@ -140,7 +151,7 @@ extension Database {
             }
         }
         // A later FTS-capable open rebuilds the index from clips.
-        try execute("DELETE FROM metadata WHERE key = 'clipSearchV1'")
+        try execute("DELETE FROM metadata WHERE key = 'clipSearchV2'")
     }
 
     private func removeSearchEntry(_ id: Clip.ID) throws {

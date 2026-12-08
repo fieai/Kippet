@@ -21,6 +21,37 @@ struct SyncBlob: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+struct SyncBlobs: Sendable {
+    var data: [SyncBlob: Data] = [:]
+    private var loaders: [SyncBlob: [@Sendable () throws -> Data]] = [:]
+
+    mutating func store(_ bytes: Data) -> SyncBlob {
+        let blob = SyncBlob(bytes)
+        data[blob] = bytes
+        return blob
+    }
+
+    mutating func add(_ blob: SyncBlob, load: @escaping @Sendable () throws -> Data) {
+        loaders[blob, default: []].append(load)
+    }
+
+    func load(_ blob: SyncBlob) throws -> Data? {
+        if let bytes = data[blob] { return bytes }
+        guard let sources = loaders[blob] else { return nil }
+        var lastError: any Error = CocoaError(.fileReadCorruptFile)
+        for load in sources {
+            do {
+                let bytes = try load()
+                guard SyncBlob(bytes) == blob else { throw CocoaError(.fileReadCorruptFile) }
+                return bytes
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+}
+
 enum SyncPayload: Codable, Equatable, Sendable {
     struct Image: Codable, Equatable, Sendable {
         let blob: SyncBlob
@@ -53,28 +84,40 @@ struct SyncClip: Codable, Equatable, Identifiable, Sendable {
 
     var isSaved: Bool { isFavorite || !groupIDs.isEmpty }
 
-    init?(_ clip: Clip, blobs: inout [SyncBlob: Data]) {
+    init?(_ clip: Clip, blobs: inout SyncBlobs) {
         guard clip.isSyncSaved else { return nil }
-        func store(_ data: Data) -> SyncBlob {
-            let blob = SyncBlob(data)
-            blobs[blob] = data
-            return blob
-        }
 
         let available: SyncPayload
         switch clip.storedPayload {
         case let .text(text, rtf, html):
-            available = .text(text, rtf: rtf.map(store), html: html.map(store))
+            available = .text(text, rtf: rtf.map { blobs.store($0) }, html: html.map { blobs.store($0) })
         case let .link(link):
             available = .link(link)
         case let .image(data, format):
-            if clip.hasPendingSyncImage, let pending = clip.pendingSyncPayload {
+            if let reference = clip.imageBlob {
+                blobs.add(reference.digest) {
+                    guard case let .image(bytes, _) = try clip.readPayload() else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    return bytes
+                }
+                available = .image(.init(blob: reference.digest, format: reference.format))
+            } else if clip.hasPendingSyncImage, let pending = clip.pendingSyncPayload {
                 available = pending
             } else {
-                available = .image(.init(blob: store(data), format: format))
+                available = .image(.init(blob: blobs.store(data), format: format))
             }
         case let .files(urls):
-            let image = clip.imageSnapshot.map { SyncPayload.Image(blob: store($0.data), format: $0.format) }
+            let image: SyncPayload.Image?
+            if let reference = clip.snapshotBlob {
+                blobs.add(reference.digest) {
+                    guard let snapshot = try clip.readImageSnapshot() else { throw CocoaError(.fileReadCorruptFile) }
+                    return snapshot.data
+                }
+                image = .init(blob: reference.digest, format: reference.format)
+            } else {
+                image = clip.imageSnapshot.map { .init(blob: blobs.store($0.data), format: $0.format) }
+            }
             available = .files(paths: urls.map(\.path), mayBeMissing: true, image: image)
         }
         id = clip.id
@@ -86,7 +129,27 @@ struct SyncClip: Codable, Equatable, Identifiable, Sendable {
         modifiedAt = clip.modifiedAt ?? clip.date
     }
 
+    private func matchingImage(in clip: Clip) -> ClipBlobKind? {
+        switch payload {
+        case let .image(image) where clip.imageBlob?.digest == image.blob && clip.imageBlob?.format == image.format:
+            return .image
+        case let .files(_, _, image?)
+            where clip.snapshotBlob?.digest == image.blob && clip.snapshotBlob?.format == image.format:
+            return .snapshot
+        default:
+            return nil
+        }
+    }
+
+    func blobsNeeded(existing: Clip?) -> [SyncBlob] {
+        if let existing, matchingImage(in: existing) != nil { return [] }
+        return payload.blobs
+    }
+
     func materialize(existing: Clip?, blobs: [SyncBlob: Data]) -> Clip {
+        let hasBytes = payload.blobs.allSatisfy { blobs[$0] != nil }
+        // Only saved cards can supply their own bytes when a peer's blob is unavailable.
+        let reusable = existing.flatMap { $0.isSyncSaved || hasBytes ? matchingImage(in: $0) : nil }
         var snapshot: ClipImage?
         let content: ClipPayload
         switch payload {
@@ -95,15 +158,17 @@ struct SyncClip: Codable, Equatable, Identifiable, Sendable {
         case let .link(link):
             content = .link(link)
         case let .image(image):
-            content = .image(blobs[image.blob] ?? Data(), format: image.format)
+            content = .image(reusable == .image ? Data() : blobs[image.blob] ?? Data(), format: image.format)
         case let .files(paths, _, image):
             content = .files(paths.map { URL(fileURLWithPath: $0) })
-            if let image, let data = blobs[image.blob] {
+            if reusable != .snapshot, let image, let data = blobs[image.blob] {
                 snapshot = ClipImage(data: data, format: image.format)
             }
         }
         let keepsRecognition = existing.map {
-            (try? $0.readPayload()) == content && (try? $0.readImageSnapshot()) == snapshot
+            let samePayload = $0.imageBlob == nil ? $0.storedPayload == content : reusable == .image
+            let sameSnapshot = $0.snapshotBlob == nil ? $0.imageSnapshot == snapshot : reusable == .snapshot
+            return samePayload && sameSnapshot
         } ?? false
         var clip = Clip(
             id: id, payload: content, date: date, sourceName: existing?.sourceName, isFavorite: isFavorite,
@@ -112,14 +177,14 @@ struct SyncClip: Codable, Equatable, Identifiable, Sendable {
             recognizedText: keepsRecognition ? existing?.recognizedText : nil,
             barcodePayloads: keepsRecognition ? existing?.barcodePayloads : nil,
             modifiedAt: modifiedAt, syncOnly: existing == nil ? true : existing?.syncOnly,
-            pendingSyncPayload: payload.blobs.allSatisfy { blobs[$0] != nil } ? nil : payload
+            pendingSyncPayload: hasBytes || reusable != nil ? nil : payload
         )
+        if reusable == .image { clip.imageBlob = existing?.imageBlob }
+        if reusable == .snapshot { clip.snapshotBlob = existing?.snapshotBlob }
+        if reusable != nil { clip.blobSource = existing?.blobSource }
         if keepsRecognition, let existing {
             clip.storedPayload = existing.storedPayload
             clip.imageSnapshot = existing.imageSnapshot
-            clip.imageBlob = existing.imageBlob
-            clip.snapshotBlob = existing.snapshotBlob
-            clip.blobSource = existing.blobSource
             clip.contentHash = existing.contentHash
         }
         return clip
@@ -172,9 +237,12 @@ struct SyncLibrary: Sendable {
     let tombstones: [SyncTombstone]
     let privateIDs: Set<UUID>
 
-    func records(blobs: inout [SyncBlob: Data]) throws -> SyncRecords {
-        try SyncRecords(
-            clips: clips.compactMap { clip in SyncClip(try clip.materializedImages(), blobs: &blobs) },
+    // Exporting uses the stored digests, so check that each referenced image is still in the archive.
+    // A missing image stops the sync, as reading its bytes did before, instead of being published.
+    func records(blobs: inout SyncBlobs) throws -> SyncRecords {
+        try Clip.checkStoredBlobs(clips.filter(\.isSyncSaved))
+        return SyncRecords(
+            clips: clips.compactMap { SyncClip($0, blobs: &blobs) },
             groups: groups.enumerated().map { SyncGroup($0.element, position: $0.offset) },
             tombstones: tombstones
         )

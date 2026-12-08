@@ -232,6 +232,103 @@ struct SyncEngineTests {
         #expect(try SyncState.decode(Data(contentsOf: movedFile)).clips.first?.title == "after rename")
     }
 
+    @Test func existingSyncBlobsKeepImageRecordsAndRecognitionWithoutSQLiteBytes() async throws {
+        let image = ClipImage(data: Data("saved image".utf8), format: "public.png")
+        let snapshot = ClipImage(data: Data("saved snapshot".utf8), format: "public.jpeg")
+        let card = Clip(id: UUID(), payload: image.payload, date: .now, isFavorite: true,
+                        recognizedText: "image OCR", barcodePayloads: ["image barcode"])
+        let path = "/missing.png"
+        let file = Clip(id: UUID(), payload: .files([URL(fileURLWithPath: path)]), date: .now, isFavorite: true,
+                        imageSnapshot: snapshot, recognizedText: "snapshot OCR", barcodePayloads: ["snapshot barcode"])
+        let device = try Device(name: "Existing blobs", history: [card, file])
+        defer { device.cleanUp() }
+        await device.engine.syncNow()
+        let originalState = try Data(contentsOf: device.stateFile)
+        let byID = Dictionary(uniqueKeysWithValues: try device.state().clips.map { ($0.id, $0.payload) })
+        #expect(byID[card.id] == .image(.init(blob: SyncBlob(image.data), format: image.format)))
+        #expect(byID[file.id] == .files(paths: [path], mayBeMissing: true,
+                                        image: .init(blob: SyncBlob(snapshot.data), format: snapshot.format)))
+
+        // The rows stay, but their bytes no longer match the digests, so any sync that read them would fail.
+        try device.archive.withDatabase { try $0.execute("UPDATE clip_blobs SET data = zeroblob(length(data))") }
+        let existing = try #require(device.store.clips.first { $0.id == card.id })
+        #expect(try existing.readPayload() != image.payload)
+        await device.engine.syncNow()
+        guard case .synced = device.engine.status else {
+            Issue.record("Expected sync to succeed without the archived bytes")
+            return
+        }
+        #expect(try Data(contentsOf: device.stateFile) == originalState)
+        let retainedCard = device.store.clips.first { $0.id == card.id }
+        #expect(retainedCard == existing)
+        #expect(retainedCard?.recognizedText == card.recognizedText)
+        #expect(retainedCard?.barcodePayloads == card.barcodePayloads)
+        let retainedFile = device.store.clips.first { $0.id == file.id }
+        #expect(retainedFile?.snapshotBlob?.digest == SyncBlob(snapshot.data))
+        #expect(retainedFile?.recognizedText == file.recognizedText)
+        #expect(retainedFile?.barcodePayloads == file.barcodePayloads)
+        #expect(retainedFile?.pendingSyncPayload == nil)
+
+        device.engine.flush()
+        #expect(try device.state().records == SyncState.decode(originalState).records)
+        #expect(try Data(contentsOf: device.stateFile) != originalState)
+    }
+
+    @Test func syncRepairsTruncatedAndSameSizeCorruptBlobs() async throws {
+        let bytes = Data("correct image bytes".utf8)
+        let image = Clip(id: UUID(), payload: .image(bytes, format: "public.png"), date: .now, isFavorite: true)
+        let device = try Device(name: "Repair blobs", history: [image])
+        defer { device.cleanUp() }
+        await device.engine.syncNow()
+        let manifest = try Data(contentsOf: device.stateFile)
+        let blob = device.deviceFolder.appending(path: "blobs").appending(path: SyncBlob(bytes).hash)
+        #expect(try Data(contentsOf: blob) == bytes)
+
+        try Data(bytes.prefix(2)).write(to: blob)
+        await device.engine.syncNow()
+        #expect(try Data(contentsOf: blob) == bytes)
+
+        let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: blob.path)
+        await device.engine.syncNow()
+        try Data(repeating: 0x41, count: bytes.count).write(to: blob)
+        try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: blob.path)
+        await device.engine.syncNow()
+        #expect(try Data(contentsOf: blob) == bytes)
+        #expect(try Data(contentsOf: device.stateFile) == manifest)
+    }
+
+    @Test func corruptPeerBlobStaysPendingUntilVerifiedBytesArrive() async throws {
+        let bytes = Data("peer image".utf8)
+        let image = Clip(id: UUID(), payload: .image(bytes, format: "public.png"), date: .now, isFavorite: true)
+        let source = try Device(name: "Source", history: [image])
+        defer { source.cleanUp() }
+        let target = try Device(name: "Target")
+        defer { target.cleanUp() }
+        await source.engine.syncNow()
+        try source.deliver(to: target)
+        let peerBlobs = target.peerFolder(source.engine.deviceID).appending(path: "blobs")
+        try FileManager.default.createDirectory(at: peerBlobs, withIntermediateDirectories: true)
+        let peerBlob = peerBlobs.appending(path: SyncBlob(bytes).hash)
+        try Data(repeating: 0x41, count: bytes.count).write(to: peerBlob, options: .atomic)
+        await target.engine.syncNow()
+        #expect(target.store.clips.first?.hasPendingSyncImage == true)
+        #expect(try target.state().clips.isEmpty)
+
+        let placeholder = peerBlobs.appending(path: ".\(peerBlob.lastPathComponent).icloud")
+        try Data().write(to: placeholder)
+        try bytes.write(to: peerBlob, options: .atomic)
+        await target.engine.syncNow()
+        #expect(target.store.clips.first?.hasPendingSyncImage == true)
+        #expect(try target.state().clips.isEmpty)
+
+        try FileManager.default.removeItem(at: placeholder)
+        await target.engine.syncNow()
+        #expect(target.store.clips.first?.pendingSyncPayload == nil)
+        #expect(target.store.clips.first?.payload == image.payload)
+        #expect(try target.state().clips.map(\.id) == [image.id])
+    }
+
     private func history(_ text: String) -> Clip {
         Clip(id: UUID(), payload: .text(text, rtf: nil, html: nil), date: .now)
     }

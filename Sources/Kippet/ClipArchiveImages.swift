@@ -25,15 +25,43 @@ extension ClipArchive {
     }
 
     func readBlob(id: Clip.ID, kind: ClipBlobKind, reference: ClipImageReference) throws -> Data {
-        try withDatabase(readOnly: true) { db in
-            try db.withStatement("SELECT data FROM clip_blobs WHERE id = ? AND kind = ? AND digest = ?") { statement in
-                try db.bind(id.uuidString, to: statement, at: 1)
-                try db.bind(kind.rawValue, to: statement, at: 2)
-                try db.bind(reference.digest.hash, to: statement, at: 3)
-                guard try db.nextRow(statement), Int(sqlite3_column_bytes(statement, 0)) == reference.byteCount else {
-                    throw CocoaError(.fileReadNoSuchFile)
+        try withDatabase(readOnly: true) { db in try readBlob(id: id, kind: kind, reference: reference, in: db) }
+    }
+
+    func readBlob(id: Clip.ID, kind: ClipBlobKind, reference: ClipImageReference, in db: Database) throws -> Data {
+        try db.withStatement("SELECT data FROM clip_blobs WHERE id = ? AND kind = ? AND digest = ?") { statement in
+            try db.bind(id.uuidString, to: statement, at: 1)
+            try db.bind(kind.rawValue, to: statement, at: 2)
+            try db.bind(reference.digest.hash, to: statement, at: 3)
+            guard try db.nextRow(statement), Int(sqlite3_column_bytes(statement, 0)) == reference.byteCount else {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            return try db.data(in: statement)
+        }
+    }
+
+    struct StoredBlob: Sendable {
+        let id: Clip.ID
+        let kind: ClipBlobKind
+        let reference: ClipImageReference
+    }
+
+    /// Whether the archive holds every referenced image, checked by length without reading the bytes.
+    /// One connection serves the whole batch: opening one per image costs more than the lookups.
+    func hasBlobs(_ blobs: [StoredBlob]) throws -> Bool {
+        guard !blobs.isEmpty else { return true }
+        return try withDatabase(readOnly: true) { db in
+            try db.withStatement("SELECT length(data) FROM clip_blobs WHERE id = ? AND kind = ? AND digest = ?") {
+                statement in
+                for blob in blobs {
+                    try db.bind(blob.id.uuidString, to: statement, at: 1)
+                    try db.bind(blob.kind.rawValue, to: statement, at: 2)
+                    try db.bind(blob.reference.digest.hash, to: statement, at: 3)
+                    guard try db.nextRow(statement),
+                          sqlite3_column_int64(statement, 0) == Int64(blob.reference.byteCount) else { return false }
+                    try db.check(sqlite3_reset(statement))
                 }
-                return try db.data(in: statement)
+                return true
             }
         }
     }
@@ -74,17 +102,47 @@ extension ClipArchive {
 }
 
 extension Database {
+    // A rowid table keeps (id, kind) in a small index. The first version declared the table WITHOUT ROWID,
+    // where SQLite loads each compared row whole, image bytes included, so every lookup read nearby images.
+    private static func blobTableSchema(_ name: String) -> String {
+        """
+        CREATE TABLE \(name) (
+            id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            data BLOB NOT NULL,
+            PRIMARY KEY (id, kind)
+        )
+        """
+    }
+
     func ensureBlobTable() throws {
         guard try !hasTable("clip_blobs") else { return }
-        try execute("""
-            CREATE TABLE IF NOT EXISTS clip_blobs (
-                id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
-                kind TEXT NOT NULL,
-                digest TEXT NOT NULL,
-                data BLOB NOT NULL,
-                PRIMARY KEY (id, kind)
-            ) WITHOUT ROWID
-            """)
+        try execute(Self.blobTableSchema("clip_blobs"))
+    }
+
+    /// Rewrites a WITHOUT ROWID image table as a rowid table with the same name, columns and constraints,
+    /// so older builds keep reading and writing it. Returns whether it rewrote the table.
+    func upgradeBlobTable() throws -> Bool {
+        guard try blobTableIsWithoutRowID() else { return false }
+        return try transaction {
+            guard try blobTableIsWithoutRowID() else { return false }
+            try execute("""
+                DROP TABLE IF EXISTS clip_blobs_upgrade;
+                \(Self.blobTableSchema("clip_blobs_upgrade"));
+                INSERT INTO clip_blobs_upgrade (id, kind, digest, data) SELECT id, kind, digest, data FROM clip_blobs;
+                DROP TABLE clip_blobs;
+                ALTER TABLE clip_blobs_upgrade RENAME TO clip_blobs;
+                """)
+            return true
+        }
+    }
+
+    private func blobTableIsWithoutRowID() throws -> Bool {
+        try withStatement("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'clip_blobs'") { statement in
+            guard try nextRow(statement), let sql = sqlite3_column_text(statement, 0) else { return false }
+            return String(cString: sql).uppercased().contains("WITHOUT ROWID")
+        }
     }
 
     func imageMigrationIsFinished() throws -> Bool {
@@ -96,6 +154,36 @@ extension Database {
             INSERT INTO metadata (key, content) VALUES ('inlineImagesV1', X'01');
             PRAGMA user_version = 2;
             """)
+    }
+
+    /// Clips whose referenced images are neither staged nor stored, so `writeBlobs` would fail for them.
+    func clipsMissingBlobs(_ clips: [Clip]) throws -> [Clip] {
+        var missing: [Clip] = []
+        let unstaged = clips.filter { clip in
+            ClipBlobKind.allCases.contains { kind in
+                (kind == .image ? clip.imageBlob : clip.snapshotBlob) != nil && clip.blobSource?.staged(kind) == nil
+            }
+        }
+        guard !unstaged.isEmpty else { return [] }
+        guard try hasTable("clip_blobs") else { return unstaged }
+        try withStatement("SELECT 1 FROM clip_blobs WHERE id = ? AND kind = ? AND digest = ?") { statement in
+            for clip in unstaged {
+                for kind in ClipBlobKind.allCases {
+                    guard let reference = kind == .image ? clip.imageBlob : clip.snapshotBlob,
+                          clip.blobSource?.staged(kind) == nil else { continue }
+                    try bind(clip.id.uuidString, to: statement, at: 1)
+                    try bind(kind.rawValue, to: statement, at: 2)
+                    try bind(reference.digest.hash, to: statement, at: 3)
+                    let stored = try nextRow(statement)
+                    try check(sqlite3_reset(statement))
+                    guard stored else {
+                        missing.append(clip)
+                        break
+                    }
+                }
+            }
+        }
+        return missing
     }
 
     func writeBlobs(for clip: Clip) throws {
