@@ -106,3 +106,7 @@ gh release create v<版本> dist/release/Kippet-<版本>.dmg /tmp/Kippet.dmg --t
 运行 `swift test` 可验证捕获、搜索、收藏、持久化和直接粘贴的焦点校验。剪贴板测试使用独立的命名剪贴板。
 
 在「控制台」里搜索子系统 `com.fieai.kippet` 和消息 `Stack attempt=`。同一个编号关联入口、焦点确认、发键和出队，`before` 与 `after` 是队列条数。
+
+## 许可证
+
+Kippet 采用 [MIT 许可证](LICENSE)。
