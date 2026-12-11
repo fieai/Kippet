@@ -88,7 +88,7 @@ xcrun notarytool store-credentials kippet-notary --apple-id <Apple ID> --team-id
 ./Scripts/package-release.sh
 ```
 
-DMG 输出到 `dist/release/Kippet-<版本>.dmg`，同时复制到 `site/downloads/Kippet.dmg`。DMG 里的应用名为 `Kippet.app`。
+DMG 输出到 `dist/release/Kippet-<版本>.dmg`，同时保存在本机 `site/downloads/Kippet.dmg`。DMG 里的应用名为 `Kippet.app`。
 
 发布到 GitHub 时，把 DMG 以带版本号和不带版本号的两个名字都上传到 Release：
 
@@ -97,11 +97,11 @@ cp dist/release/Kippet-<版本>.dmg /tmp/Kippet.dmg
 gh release create v<版本> dist/release/Kippet-<版本>.dmg /tmp/Kippet.dmg --title "Kippet <版本>"
 ```
 
-- [Kippet 官网](https://kippet.mindmesh.site/) 有中文和[英文](https://kippet.mindmesh.site/en/)两版，下载按钮指向 GitHub Releases 的最新 DMG。非中文浏览器首次访问会进入英文版，切换语言后会记住选择。
+- [Kippet 官网](https://kippet.zctd.tech/) 有中文和[英文](https://kippet.zctd.tech/en/)两版，下载按钮指向 GitHub Releases 的最新 DMG。非中文浏览器首次访问会进入英文版，切换语言后会记住选择。
 
-修改 `site/` 后运行 `./Scripts/deploy.sh` 发布官网。脚本通过 SSH 上传中英文页面及静态素材，校验后切换 `sense:/opt/projects/kippet/current`，保留旧版本并核对公网文件。`./Scripts/deploy.sh --dry-run` 可查看发布目标。
+官网源码和部署说明在 [ZCTD 仓库](https://github.com/zctd-tech/zctd/tree/main/sites/kippet)。`./Scripts/deploy.sh` 从相邻的 `zctd` 工作区发布，也可通过 `ZCTD_WEBSITE` 指定。`./Scripts/deploy.sh --dry-run` 可查看发布目标。
 
-域名入口由 Cloudflare Zero Trust 中 `sense-tunnel` 的已发布应用路由管理。安装包通过 GitHub Releases 发布。
+新域名由 Sense 上的 Nginx 提供 HTTPS，旧域名仍走 `sense-tunnel`。安装包通过 GitHub Releases 发布。
 
 运行 `swift test` 可验证捕获、搜索、收藏、持久化和直接粘贴的焦点校验。剪贴板测试使用独立的命名剪贴板。
 
